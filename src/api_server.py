@@ -35,8 +35,10 @@ from src.feedback_store import (
 )
 from src.instrumentation.logging import get_logger
 from src.ranking.ranker import EnsembleRanker
+from src.ranking.reranker import get_cross_encoder
 from src.retriever import filter_retrieved_chunks, BM25Retriever, FAISSRetriever, IndexKeywordRetriever, get_page_numbers, load_artifacts
 from src.user_feedback_model import TopicExtractor, estimate_difficulty
+from src.semantic_cache import SemanticQueryAnswerCache
 
 # Constants
 INDEX_PREFIX = "textbook_index"
@@ -49,6 +51,8 @@ _ranker: Optional[EnsembleRanker] = None
 _config: Optional[RAGConfig] = None
 _logger = None
 _topic_extractor: Optional[TopicExtractor] = None
+_semantic_cache: Optional[SemanticQueryAnswerCache] = None
+_cross_encoder = None  # Cross-encoder for cache validation
 
 
 class SourceItem(BaseModel):
@@ -89,6 +93,8 @@ class ChatResponse(BaseModel):
     chunks_used: List[int]
     chunks_by_page: Dict[int, List[str]]
     query: str
+    cache_hit: bool = False  # Whether this answer was retrieved from cache
+    cache_metadata: Optional[Dict] = None  # Cache details if hit (similarity score, etc.)
 
 
 def _resolve_config_path() -> pathlib.Path:
@@ -169,7 +175,7 @@ def _retrieve_and_rank(query: str, top_k: Optional[int] = None):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize artifacts on startup."""
-    global _artifacts, _retrievers, _ranker, _config, _logger, _topic_extractor
+    global _artifacts, _retrievers, _ranker, _config, _logger, _topic_extractor, _semantic_cache, _cross_encoder
 
     config_path = _resolve_config_path()
     if not config_path.exists():
@@ -217,7 +223,23 @@ async def lifespan(app: FastAPI):
         else:
             _topic_extractor = None
 
+        # Initialize semantic query-answer cache
+        _semantic_cache = SemanticQueryAnswerCache(
+            cache_dir=str(artifacts_dir / "cache"),
+            similarity_threshold=0.85
+        )
+        
+        # Initialize cross-encoder for strict cache validation
+        try:
+            _cross_encoder = get_cross_encoder()
+            print("✓ Cross-encoder loaded for cache validation")
+        except Exception as ce_error:
+            print(f"Warning: Could not load cross-encoder: {ce_error}")
+            print("  Cache will use embedding similarity only")
+            _cross_encoder = None
+
         print("TokenSmith API initialized successfully")
+        print(f"Semantic cache initialized with {_semantic_cache.get_cache_size()} entries")
     except Exception as exc:
         print(f"Warning: Could not load artifacts: {exc}")
         print("   Run indexing first or check your configuration")
@@ -257,6 +279,25 @@ app.add_middleware(
 async def health_check():
     """Health check endpoint."""
     return {"status": "ok", "message": "TokenSmith API is running"}
+
+
+@app.get("/api/cache/stats")
+async def get_cache_stats():
+    """Get semantic cache statistics."""
+    if _semantic_cache is None:
+        raise HTTPException(status_code=503, detail="Cache not initialized")
+    
+    return _semantic_cache.get_stats()
+
+
+@app.post("/api/cache/clear")
+async def clear_cache():
+    """Clear the semantic cache."""
+    if _semantic_cache is None:
+        raise HTTPException(status_code=503, detail="Cache not initialized")
+    
+    _semantic_cache.clear_cache()
+    return {"status": "ok", "message": "Cache cleared"}
 
 
 @app.post("/api/feedback", response_model=FeedbackResponse)
@@ -498,11 +539,56 @@ async def chat(request: ChatRequest):
 
     chunks = _artifacts["chunks"]
     sources = _artifacts["sources"]
+    
+    # CACHE CHECK: Try to get cached answer before doing retrieval
+    cache_hit = False
+    cache_metadata = None
+    
+    try:
+        if not disable_chunks and _semantic_cache is not None:
+            # Get query embedding for cache lookup
+            embedder = _retrievers[0].embedder  # FAISSRetriever has embedder
+            query_embedding = embedder.encode(request.query)
+            
+            # Try to retrieve cached answer with cross-encoder validation
+            cached_result = _semantic_cache.get_cached_answer(
+                query_embedding,
+                cross_encoder_validator=_cross_encoder,  # Use cross-encoder for strict validation
+                new_query=request.query,
+                validation_threshold=0.5  # Cross-encoder scores are typically normalized 0-1
+            )
+            
+            if cached_result and cached_result.get("cache_hit"):
+                # USE CACHED ANSWER
+                cache_hit = True
+                cache_metadata = {
+                    "similarity": cached_result.get("similarity"),
+                    "validation_score": cached_result.get("validation_score"),
+                    "validation_method": cached_result.get("validation_method"),
+                    "cached_query": cached_result.get("cached_query"),
+                }
+                answer_text = cached_result["answer"]
+                ranked_chunks = cached_result.get("retrieved_chunks", [])
+                topk_idxs = []  # Cache hits don't have chunk indices
+                ordered_ranked_scores = {}
+                
+                print(f"✓ CACHE HIT: Reusing answer for similar query '{request.query[:50]}...'")
+                print(f"  Validation method: {cached_result.get('validation_method')}")
+                print(f"  Validation score: {cached_result.get('validation_score'):.4f}")
+            else:
+                cache_hit = False
+    except Exception as cache_error:
+        print(f"Cache lookup error (non-fatal): {cache_error}")
+        cache_hit = False
 
     try:
         # 2. Retrieval & Ranking (SAFE against mocked None return)
-        if disable_chunks:
+        if cache_hit:
+            # Skip retrieval since we have cached answer
+            page_nums = {}
+        elif disable_chunks:
             ranked_chunks, topk_idxs, ordered_ranked_scores = [], [], {}
+            page_nums = {}
         else:
             retrieval_result = _retrieve_and_rank(
                 request.query, top_k=max_chunks
@@ -522,35 +608,52 @@ async def chat(request: ChatRequest):
             ordered_ranked_scores = ordered_ranked_scores or {}
 
             ranked_chunks = [chunks[i] for i in topk_idxs[:max_chunks]]
+            page_nums = get_page_numbers(topk_idxs, _artifacts["meta"]) or {}
 
         if not _config.gen_model:
             raise HTTPException(status_code=500, detail="Model path not configured.")
 
-        # 3. Full Generation
-        try:
-            answer_text = "".join(
-                answer(
-                    request.query,
-                    ranked_chunks,
-                    _config.gen_model,
-                    _config.max_gen_tokens,
-                    system_prompt_mode=prompt_type,
-                    temperature=temperature,
+        # 3. Full Generation (skip if cache hit)
+        if not cache_hit:
+            try:
+                answer_text = "".join(
+                    answer(
+                        request.query,
+                        ranked_chunks,
+                        _config.gen_model,
+                        _config.max_gen_tokens,
+                        system_prompt_mode=prompt_type,
+                        temperature=temperature,
+                    )
                 )
-            )
-        except Exception as gen_error:
-            print(f"Generation failed: {str(gen_error)}")
-            answer_text = (
-                "I'm sorry, but I couldn't generate a response due to an internal error."
-            )
+            except Exception as gen_error:
+                print(f"Generation failed: {str(gen_error)}")
+                answer_text = (
+                    "I'm sorry, but I couldn't generate a response due to an internal error."
+                )
+            
+            # CACHE STORAGE: Store new answer in cache
+            try:
+                if _semantic_cache is not None and not disable_chunks:
+                    embedder = _retrievers[0].embedder
+                    query_embedding = embedder.encode(request.query)
+                    _semantic_cache.store(
+                        request.query,
+                        query_embedding,
+                        answer_text,
+                        ranked_chunks
+                    )
+            except Exception as store_error:
+                print(f"Cache storage error (non-fatal): {store_error}")
 
         # 4. Post-processing (Metadata & Pages)
-        page_nums = get_page_numbers(topk_idxs, _artifacts["meta"]) or {}
+        if not page_nums:
+            page_nums = get_page_numbers(topk_idxs if 'topk_idxs' in locals() else [], _artifacts["meta"]) or {}
 
         sources_used = set()
         chunks_by_page: Dict[int, List[str]] = {}
 
-        for i in topk_idxs[:max_chunks]:
+        for i in (topk_idxs if 'topk_idxs' in locals() else [])[:max_chunks]:
             source_text = sources[i]
             pages = page_nums.get(i, [1])
 
@@ -566,12 +669,12 @@ async def chat(request: ChatRequest):
 
 
         # 5. Logging
-        if _logger:
+        if _logger and not cache_hit:  # Don't log cache hits
             success_log = _create_log(
                 chunks,
                 sources,
-                topk_idxs,
-                ordered_ranked_scores,
+                topk_idxs if 'topk_idxs' in locals() else [],
+                ordered_ranked_scores if 'ordered_ranked_scores' in locals() else {},
                 page_nums,
                 [answer_text],
                 request,
@@ -587,9 +690,10 @@ async def chat(request: ChatRequest):
         answer_id = str(uuid4())
         session_id = request.session_id or str(uuid4())
         retrieval_info = {
-            "chunks_used": topk_idxs[:max_chunks],
-            "page_numbers": get_page_numbers(topk_idxs, _artifacts["meta"]),
+            "chunks_used": (topk_idxs if 'topk_idxs' in locals() else [])[:max_chunks],
+            "page_numbers": page_nums,
             "index_prefix": INDEX_PREFIX,
+            "cache_hit": cache_hit,
         }
         save_answer(
             answer_id=answer_id,
@@ -622,9 +726,11 @@ async def chat(request: ChatRequest):
             session_id=session_id,
             answer=answer_text.strip() if answer_text and answer_text.strip() else "No response generated",
             sources=list(sources_used),
-            chunks_used=topk_idxs,
+            chunks_used=(topk_idxs if 'topk_idxs' in locals() else []),
             chunks_by_page=chunks_by_page,
             query=request.query,
+            cache_hit=cache_hit,
+            cache_metadata=cache_metadata,
         )
 
     except Exception as e:
