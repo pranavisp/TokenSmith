@@ -226,7 +226,8 @@ async def lifespan(app: FastAPI):
         # Initialize semantic query-answer cache
         _semantic_cache = SemanticQueryAnswerCache(
             cache_dir=str(artifacts_dir / "cache"),
-            similarity_threshold=0.85
+            similarity_threshold=0.85,
+            max_entries=500
         )
         
         # Initialize cross-encoder for strict cache validation
@@ -568,8 +569,8 @@ async def chat(request: ChatRequest):
                     "cached_query": cached_result.get("cached_query"),
                 }
                 answer_text = cached_result["answer"]
-                ranked_chunks = cached_result.get("retrieved_chunks", [])
-                topk_idxs = []  # Cache hits don't have chunk indices
+                topk_idxs = [int(i) for i in cached_result.get("retrieved_chunks", []) if isinstance(i, (int, str))]
+                ranked_chunks = [chunks[i] for i in topk_idxs[:max_chunks]]
                 ordered_ranked_scores = {}
                 
                 print(f"✓ CACHE HIT: Reusing answer for similar query '{request.query[:50]}...'")

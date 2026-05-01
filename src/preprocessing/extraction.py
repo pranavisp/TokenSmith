@@ -3,8 +3,8 @@ import re
 import json
 from typing import List, Dict
 import sys
-from docling.datamodel.pipeline_options import PdfPipelineOptions
-from docling.document_converter import DocumentConverter, PdfFormatOption, InputFormat
+from docling.datamodel.pipeline_options import PipelineOptions
+from docling.document_converter import DocumentConverter
 from docling.backend.docling_parse_v2_backend import DoclingParseV2DocumentBackend
 
 def extract_sections_from_markdown(

@@ -37,18 +37,20 @@ class SemanticQueryAnswerCache:
     - Tracks cache statistics (hit rate, access patterns)
     """
     
-    def __init__(self, cache_dir: str = "index/cache", similarity_threshold: float = 0.85):
+    def __init__(self, cache_dir: str = "index/cache", similarity_threshold: float = 0.85, max_entries: int = 500):
         """
         Initialize the semantic cache.
         
         Args:
             cache_dir: Directory to store cache database
             similarity_threshold: Minimum embedding similarity for retrieval (0-1)
+            max_entries: Maximum number of cache entries to retain before eviction
         """
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "semantic_cache.db"
         self.similarity_threshold = similarity_threshold
+        self.max_entries = max_entries
         
         # Statistics tracking
         self.stats = {
@@ -57,6 +59,7 @@ class SemanticQueryAnswerCache:
             "cache_misses": 0,
             "validation_passed": 0,
             "validation_failed": 0,
+            "evicted_entries": 0,
         }
         
         self._init_db()
@@ -80,7 +83,7 @@ class SemanticQueryAnswerCache:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_timestamp ON query_answers(timestamp)")
     
     def store(self, query: str, query_embedding: np.ndarray, answer: str, 
-              retrieved_chunks: List[str]) -> str:
+              retrieved_chunks: List[int]) -> str:
         """
         Store a query-answer pair in the cache.
         
@@ -88,7 +91,7 @@ class SemanticQueryAnswerCache:
             query: The user's question
             query_embedding: The embedding vector for the query
             answer: The generated answer
-            retrieved_chunks: List of chunks used to generate the answer
+            retrieved_chunks: List of chunk indices used to generate the answer
             
         Returns:
             Query ID (hash of query text)
@@ -108,6 +111,7 @@ class SemanticQueryAnswerCache:
                 conn.commit()
             
             self.stats["queries_cached"] += 1
+            self._enforce_cache_size()
             return query_id
         except Exception as e:
             print(f"Error storing in cache: {e}")
@@ -250,6 +254,32 @@ class SemanticQueryAnswerCache:
                 WHERE query_id = ?
             """, (timestamp, query_id))
             conn.commit()
+
+    def _enforce_cache_size(self):
+        """Evict the oldest cache entries when the cache exceeds max_entries."""
+        if self.max_entries <= 0:
+            return
+
+        with sqlite3.connect(self.db_path) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM query_answers").fetchone()[0]
+            if count <= self.max_entries:
+                return
+
+            to_remove = count - self.max_entries
+            rows = conn.execute(
+                "SELECT query_id FROM query_answers ORDER BY last_accessed ASC, timestamp ASC LIMIT ?",
+                (to_remove,)
+            ).fetchall()
+            query_ids = [row[0] for row in rows]
+            if not query_ids:
+                return
+
+            conn.executemany(
+                "DELETE FROM query_answers WHERE query_id = ?",
+                [(query_id,) for query_id in query_ids],
+            )
+            conn.commit()
+            self.stats["evicted_entries"] += len(query_ids)
     
     @staticmethod
     def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
